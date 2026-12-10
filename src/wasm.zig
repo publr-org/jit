@@ -72,18 +72,7 @@ export fn compileWithTheme(
     theme_len: usize,
 ) ?[*]u8 {
     out_len = 0;
-    const parsed = std.json.parseFromSlice(
-        jit.Theme,
-        gpa,
-        theme_ptr[0..theme_len],
-        .{
-            .ignore_unknown_fields = true,
-        },
-    ) catch return null;
-    defer parsed.deinit();
-
-    const merged = jit.extendThemeRuntime(gpa, default_theme, parsed.value) catch return null;
-    defer gpa.free(merged.tokens);
+    const merged = themed(theme_ptr[0..theme_len]) orelse return null;
 
     const css = compileClasses(classes_ptr[0..classes_len], merged) catch return null;
     out_len = css.len;
@@ -99,22 +88,49 @@ export fn resolveClassesWithTheme(
     theme_len: usize,
 ) ?[*]u8 {
     out_len = 0;
-    const parsed = std.json.parseFromSlice(
-        jit.Theme,
-        gpa,
-        theme_ptr[0..theme_len],
-        .{
-            .ignore_unknown_fields = true,
-        },
-    ) catch return null;
-    defer parsed.deinit();
-
-    const merged = jit.extendThemeRuntime(gpa, default_theme, parsed.value) catch return null;
-    defer gpa.free(merged.tokens);
+    const merged = themed(theme_ptr[0..theme_len]) orelse return null;
 
     const json = resolveClasses(classes_ptr[0..classes_len], merged) catch return null;
     out_len = json.len;
     return json.ptr;
+}
+
+/// The last theme override read, merged over the default: an editor sends the same theme
+/// with every compile while classes change, so it is parsed and merged once, and again
+/// only when its text changes.
+var theme_kept: ?struct {
+    hash: u64,
+    parsed: std.json.Parsed(jit.Theme),
+    merged: jit.Theme,
+} = null;
+
+fn themed(text: []const u8) ?jit.Theme {
+    const hash = std.hash.Wyhash.hash(0, text);
+
+    if (theme_kept) |kept| {
+        if (kept.hash == hash) return kept.merged;
+    }
+
+    const parsed = std.json.parseFromSlice(jit.Theme, gpa, text, .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    const merged = jit.extendThemeRuntime(gpa, default_theme, parsed.value) catch {
+        parsed.deinit();
+        return null;
+    };
+
+    if (theme_kept) |old| {
+        gpa.free(old.merged.tokens);
+        old.parsed.deinit();
+    }
+
+    theme_kept = .{
+        .hash = hash,
+        .parsed = parsed,
+        .merged = merged,
+    };
+
+    return merged;
 }
 
 fn resolveClasses(input: []const u8, active_theme: jit.Theme) ![]u8 {
